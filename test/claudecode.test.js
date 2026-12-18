@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  claudePrintArgs, foldClaudeEvent, toolStatusLine, paymentFailText,
+  claudePrintArgs, claudeModelArg, foldClaudeEvent, toolStatusLine, paymentFailText,
   AUTO_CLAUDE_SYSTEM, CLAUDE_MISSING, spawnClaudePrint, setClaudeRunnerForTest,
   runClaudeCode,
 } from '../lib/claudecode.js';
@@ -27,6 +27,18 @@ test('claudePrintArgs is the official print loop, not a RUN: parser', () => {
   assert.ok(args.includes('s1'));
   assert.ok(args.includes('write hello'));
   assert.ok(!args.includes('RUN:'));
+});
+
+test('claudeModelArg never passes --model openzoo/auto', () => {
+  for (const id of ['openzoo/auto', 'openzoo-auto', 'auto', '', undefined]) {
+    assert.equal(claudeModelArg(id), undefined, String(id));
+    const args = claudePrintArgs({ prompt: 'go', model: id });
+    assert.equal(args.includes('--model'), false, String(id));
+  }
+  assert.equal(claudeModelArg('openzoo-claude-sonnet-5'), 'openzoo-claude-sonnet-5');
+  const pinned = claudePrintArgs({ prompt: 'go', model: 'openzoo-claude-sonnet-5' });
+  assert.ok(pinned.includes('--model'));
+  assert.ok(pinned.includes('openzoo-claude-sonnet-5'));
 });
 
 test('foldClaudeEvent maps stream-json, not RUN:/WRITE: text', () => {
