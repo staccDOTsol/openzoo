@@ -548,6 +548,135 @@ test('POST /v1/messages is forwarded byte-for-byte (passthrough shim)', async (t
 });
 
 
+test('Auto aliases pass through untouched — Fly owns classification and retry', async () => {
+  const ids = [
+    ...CATALOG,
+    'inclusionai/ling-2.6-flash',
+    'meta-llama/llama-3.1-8b-instruct',
+    'mistralai/mistral-nemo',
+  ];
+  process.env.OPENZOO_DEFAULT_MODEL = 'x-ai/grok-4.6';
+  try {
+    for (const alias of ['openzoo/auto', 'openzoo-auto', 'auto', 'AUTO']) {
+      assert.equal(resolveModel(alias, ids), null, `${alias} must not be resolved locally`);
+      assert.equal(unopenrouter(alias, ids), null, `${alias} must not be treated as a vendor id`);
+    }
+  } finally {
+    delete process.env.OPENZOO_DEFAULT_MODEL;
+  }
+
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { dirname, join } = await import('node:path');
+  const modelsSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../lib/models.js'), 'utf8');
+  const proxySrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../lib/proxy.js'), 'utf8');
+  // No sidecar Auto classifier, tiny-classify pin, or local 429 fallback chain.
+  assert.doesNotMatch(modelsSrc, /export function rewriteChatModel/);
+  assert.doesNotMatch(proxySrc, /routeChatBody\s*\(/);
+  assert.doesNotMatch(proxySrc, /rewriteChatModel/);
+  assert.doesNotMatch(proxySrc, /fallbackChain\s*\(/);
+});
+
+test('POST /v1/chat/completions passes openzoo/auto through untouched (Fly classifies)', async (t) => {
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fs = await import('node:fs');
+  const { config } = await import('../lib/config.js');
+  const { resetZooModelIdsCache } = await import('../lib/models.js');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-auto-'));
+  const prev = {
+    apiBase: config.apiBase,
+    port: config.port,
+    walletPath: config.walletPath,
+    noTopup: process.env.OPENZOO_NO_AUTOTOPUP,
+    sessionPath: process.env.OPENZOO_SESSION_PATH,
+  };
+  process.env.OPENZOO_NO_AUTOTOPUP = '1';
+  process.env.OPENZOO_NO_OPEN = '1';
+  process.env.OPENZOO_SESSION_PATH = path.join(tmp, 'session.json');
+  config.walletPath = path.join(tmp, 'wallet.json');
+
+  const seen = [];
+  const up = await new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url.split('?')[0] === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          object: 'list',
+          data: [
+            pricedRow('openzoo/auto'),
+            pricedRow('x-ai/grok-4.6'),
+            pricedRow('google/gemini-3.7-flash'),
+            pricedRow('inclusionai/ling-2.6-flash'),
+          ],
+        }));
+        return;
+      }
+      let buf = '';
+      req.on('data', (c) => { buf += c; });
+      req.on('end', () => {
+        seen.push({ path: req.url.split('?')[0], raw: buf });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: 'chatcmpl_test', object: 'chat.completion', created: 1,
+          model: JSON.parse(buf || '{}').model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+    server.on('error', reject);
+  });
+
+  resetZooModelIdsCache();
+  config.apiBase = `http://127.0.0.1:${up.address().port}`;
+  config.port = 0;
+  const { startProxy } = await import('../lib/proxy.js');
+  const proxy = await startProxy({ silent: true, autoTunnel: false });
+  t.after(async () => {
+    await new Promise((resolve) => {
+      try { proxy.server?.closeAllConnections?.(); } catch { /* already */ }
+      if (!proxy.server) { resolve(); return; }
+      proxy.server.close(() => resolve());
+      setTimeout(resolve, 400).unref?.();
+    });
+    await new Promise((resolve) => {
+      try { up.closeAllConnections?.(); } catch { /* already */ }
+      up.close(() => resolve());
+      setTimeout(resolve, 400).unref?.();
+    });
+    config.apiBase = prev.apiBase;
+    config.port = prev.port;
+    config.walletPath = prev.walletPath;
+    if (prev.noTopup == null) delete process.env.OPENZOO_NO_AUTOTOPUP;
+    else process.env.OPENZOO_NO_AUTOTOPUP = prev.noTopup;
+    if (prev.sessionPath == null) delete process.env.OPENZOO_SESSION_PATH;
+    else process.env.OPENZOO_SESSION_PATH = prev.sessionPath;
+    resetZooModelIdsCache();
+  });
+
+  const port = proxy.server.address().port;
+  const body = JSON.stringify({
+    model: 'openzoo/auto',
+    max_tokens: 16,
+    messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
+  });
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  });
+  const text = await r.text();
+  assert.equal(r.status, 200, `expected 200, got ${r.status} ${text}`);
+
+  const forwarded = seen.filter(request => request.path === '/v1/chat/completions' && request.raw === body);
+  assert.equal(forwarded.length, 1, 'auto request must reach the backend exactly once and byte-for-byte');
+  assert.equal(JSON.parse(forwarded[0].raw).model, 'openzoo/auto');
+});
+
 test('unopenrouter: a vendor-prefixed id becomes the bare door id when the catalog serves it', () => {
   const ids = ['grok-4.3', 'claude-sonnet-5', 'x-ai/grok-4.6', 'openzoo/auto'];
   assert.equal(resolveModel('x-ai/grok-4.3', ids), 'grok-4.3');
