@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
+
+const require = createRequire(import.meta.url);
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 import {
   HARNESS_STATUS, NVM_SH_URL, CLAUDE_UNIX_INSTALL, CLAUDE_WIN_PS1, NVM_WINDOWS_SETUP,
   UNIX_PATH_SNIPPET,
@@ -233,4 +238,57 @@ test('shouldSkipHarnessAutostart honors test flags; kick is a no-op then', () =>
   assert.equal(kickHarnessAutostart({ env: { OZ_SKIP_HARNESS: '1' } }), null);
   setHarnessInstallRunnerForTest(null);
   setHarnessStateForTest({ ready: false });
+});
+
+test('release notes lead with dmg/exe/msi/AppImage and first-run, not a curl recipe', () => {
+  const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
+  const notes = readFileSync(path.join(root, '.github', 'grokui-release-notes.md'), 'utf8');
+  const lead = notes.trim().split('\n').slice(0, 6).join('\n');
+  assert.match(lead, /arm64\.dmg/);
+  assert.match(lead, /exe or msi|exe\/msi/i);
+  assert.match(lead, /AppImage/);
+  assert.match(lead, /installs Claude, Node 24, and openzoo on first run/i);
+  assert.match(lead, /Do not paste the old nvm\/curl recipe/);
+  for (const src of [readme, notes]) {
+    assert.match(src, /openzoo claude/);
+    assert.match(src, /(?:\*\*not\*\* need to authenticate Claude first|No Claude login first)/);
+    assert.doesNotMatch(src, /curl -fsSL https:\/\/claude\.ai\/install\.sh \| bash/);
+    assert.doesNotMatch(src, /raw\.githubusercontent\.com\/nvm-sh\/nvm/);
+    assert.doesNotMatch(src, /irm https:\/\/claude\.ai\/install\.ps1 \| iex/);
+  }
+  assert.match(readme, /Silicon Mac → arm64\.dmg/);
+  assert.match(readme, /Windows → exe\/msi/);
+  assert.match(readme, /Linux → AppImage/);
+  assert.doesNotMatch(readme, /source ~\/\.zshrc/);
+});
+
+test('Windows pack ships MSI alongside NSIS; grokui first-run installs after paint', () => {
+  const appPkg = require('../grokui-app/package.json');
+  const grokui = readFileSync(path.join(root, 'lib', 'grokui.mjs'), 'utf8');
+  const main = readFileSync(path.join(root, 'grokui-app', 'main.js'), 'utf8');
+  const launch = readFileSync(path.join(root, 'lib', 'launch.js'), 'utf8');
+  const winYml = readFileSync(path.join(root, '.github', 'workflows', 'grokui-windows.yml'), 'utf8');
+  const targets = JSON.stringify(appPkg.build.win.target);
+  assert.match(targets, /nsis/);
+  assert.match(targets, /msi/);
+  assert.match(winYml, /\*\.msi/);
+  assert.match(winYml, /no MSI produced/);
+  assert.match(grokui, /void kickHarnessAutostart\(\)/);
+  assert.match(grokui, /same rule as :8402/);
+  const listen = grokui.slice(grokui.indexOf('server.listen'), grokui.indexOf('export {'));
+  assert.match(listen, /void kickHarnessAutostart/);
+  assert.doesNotMatch(listen, /await\s+ensureHarness/);
+  assert.doesNotMatch(listen, /await\s+kickHarnessAutostart/);
+  assert.match(grokui, /req\.url === '\/harness'/);
+  assert.match(grokui, /id="harnessBar"/);
+  assert.match(grokui, /Installing Claude…/);
+  assert.match(grokui, /refreshHarnessBar/);
+  assert.match(grokui, /from '\.\/harness-install\.js'/);
+  assert.doesNotMatch(main, /await\s+ensureHarness/);
+  assert.match(main, /do not await it here/);
+  const setupAt = launch.indexOf("if (argv.includes('--setup'))");
+  const setupBlock = launch.slice(setupAt, launch.indexOf('return;', setupAt) + 8);
+  assert.match(setupBlock, /applyOpenzooClaudeSetup/);
+  assert.doesNotMatch(setupBlock, /startProxy/);
+  assert.doesNotMatch(setupBlock, /spawn\(/);
 });
