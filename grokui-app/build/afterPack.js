@@ -109,7 +109,15 @@ const OPENZOO_SIDECAR_REQUIRED = [
   'lib/runguard.js',
   'lib/racesettle.js',
   'lib/hrr.js',
+  'lib/modelroute.js',
+  'lib/models.js',
   'lib/proxy.js',
+  'lib/grokcli.js',
+  'lib/grokbotFetch.js',
+  'lib/openzooPathShim.js',
+  'lib/cursorbackend.js',
+  'lib/cursorapi.js',
+  'lib/grokbotAccount.js',
   'bin/openzoo.js',
 ];
 
@@ -150,16 +158,16 @@ function overlayRepoOpenzooSidecar(stagedNM, projectDir) {
   const repo = path.join(projectDir, '..');
   const dest = path.join(stagedNM, 'openzoo');
   if (!fs.existsSync(dest)) return;
-  const srcLib = path.join(repo, 'lib');
-  const destLib = path.join(dest, 'lib');
-  if (!fs.existsSync(srcLib) || !fs.statSync(srcLib).isDirectory()) {
-    throw new Error(`[afterPack] overlay source missing: ${srcLib}`);
+  const libSrc = path.join(repo, 'lib');
+  const libDest = path.join(dest, 'lib');
+  if (!fs.existsSync(libSrc) || !fs.statSync(libSrc).isDirectory()) {
+    throw new Error(`[afterPack] overlay source missing: ${libSrc}`);
   }
   // Copy the WHOLE repo lib tree. Overlaying cursorbackend.js alone onto
   // npm's grokbotAccount.js (no grokroomAgentId) is the Linux ESM crash:
   //   does not provide an export named 'grokroomAgentId'
   // macOS is case-insensitive so a checkout hid it; AppImage/linux is not.
-  fs.cpSync(srcLib, destLib, {
+  fs.cpSync(libSrc, libDest, {
     recursive: true,
     filter: (src) => {
       const base = path.basename(src);
