@@ -1,4 +1,4 @@
-- Silicon Mac users download the arm64.dmg
+- Silicon Mac: download the arm64.dmg
 - Windows: the exe or msi
 - Linux: the AppImage
 
@@ -9,7 +9,6 @@ The app installs Claude, Node 24, and openzoo on first run. Do not paste the old
 #68: gzip relay (no Content-Encoding-stripped gzip 400s).
 #66: Claude Code / Auto on a PTY (/agents /tasks).
 #69: autoheal packed :8402 sidecar (respawn without window restart; 402 still Pay).
-
 ## Claude Code / Auto
 
 Orange Auto is `openzoo claude` then `claude` — not a `RUN:` text parser. First launch (or the first time you flip orange Auto) installs the official Claude CLI, Node 24, and global openzoo, then points Anthropic at the local OpenZoo proxy. No Claude login first. No paste recipe.
