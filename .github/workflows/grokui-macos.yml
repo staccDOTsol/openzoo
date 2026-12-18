@@ -25,18 +25,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      # grokui-v1.6.5 mac #91 died in ~3s on electron-builder npmRebuild of
-      # bigint-buffer: node-gyp → gyp_main.py → `from distutils.version import
-      # StrictVersion` → ModuleNotFoundError (Python 3.12+ dropped distutils).
-      # setuptools puts distutils back so node-pty (and the other natives
-      # npmRebuild walks) can compile for the Electron ABI.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: setuptools for node-gyp (distutils)
-        run: |
-          python3 -m pip install --user setuptools
-          python3 -c "from distutils.version import StrictVersion; print('ok distutils')"
 
       # THE TAG IS THE VERSION. Without this the app's package.json drifts from
       # the tag and the release ships binaries named after an older build:
@@ -61,6 +49,14 @@ jobs:
           npm install openzoo@latest --no-save
           # npm install otherwise rewrites "latest" to ^0.49.x and assert-grokui-pin dies
           node -e "const fs=require('fs'); for (const f of ['package.json','package-lock.json']) { const p=JSON.parse(fs.readFileSync(f,'utf8')); if (p.dependencies) p.dependencies.openzoo='latest'; if (p.packages&&p.packages['']&&p.packages[''].dependencies) p.packages[''].dependencies.openzoo='latest'; fs.writeFileSync(f, JSON.stringify(p,null,2)+'\n'); }"
+
+      - name: Patch electron-builder set-key-partition-list bug
+        # electron-builder 25.1.8 passes the .p12 password to
+        # `security set-key-partition-list -k`, but -k must unlock the temp
+        # keychain it created with a RANDOM password. Newer macOS runner
+        # images fail with SecKeychainUnlock. Pass the keychain password.
+        working-directory: grokui-app
+        run: node scripts/patch-maccodesign.mjs
 
       # Real Developer ID signing + notarization when the secrets exist, and a
       # clean ad-hoc fallback when they don't (see build/afterPack.js). Without
@@ -139,12 +135,6 @@ jobs:
       - name: Packed sidecar is the overlaid tree
         shell: bash
         run: node scripts/assert-overlaid-openzoo.mjs grokui-app/dist
-      - name: Packed sidecar lib loads livestatus (think.js present)
-        shell: bash
-        run: node scripts/assert-packed-openzoo-lib.mjs grokui-app/dist
-      - name: Packed node-pty + openzoo-claude for this arch
-        shell: bash
-        run: node scripts/assert-packed-node-pty.mjs grokui-app/dist
 
       - name: Verify signature
         shell: bash

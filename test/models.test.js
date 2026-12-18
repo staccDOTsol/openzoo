@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveModel, isTinyClassify, pickClassifierModel, raiseReasoningMaxTokens, rewriteChatModel, REASONING_MODEL_RE, displayNameFor, publishModelList, anthropicModelList, modelsListForRequest, anthropicNativeAlias, ANTHROPIC_NATIVE_ALIASES, isHarnessAliasId, isQuoteableModel, quoteableRows } from '../lib/models.js';
+import { resolveModel, unopenrouter, displayNameFor, publishModelList, anthropicModelList, modelsListForRequest, anthropicNativeAlias, ANTHROPIC_NATIVE_ALIASES, isHarnessAliasId, isQuoteableModel, pickClaudePickerRows, quoteableRows } from '../lib/models.js';
 import { applyClaudeCodeCatalogEnv, claudeZooEnv, resolveClaudeCli, claudeCodeBinDirs } from '../lib/launch.js';
-import { anthropicToOpenAI } from '../lib/anthropic.js';
 
 
 // Hermetic: resolveModel honours OPENZOO_DEFAULT_MODEL, so an ambient value
@@ -77,25 +76,6 @@ test('OPENZOO_DEFAULT_MODEL=opus-5 does not swallow an explicit catalog pick', (
   try {
     assert.equal(resolveModel('x-ai/grok-4.6', ids), null);
     assert.equal(resolveModel('openzoo-grok-4.6', ids), 'x-ai/grok-4.6');
-    const grok = rewriteChatModel({
-      model: 'x-ai/grok-4.6',
-      max_tokens: 2000,
-      messages: Array.from({ length: 20 }, (_, i) => ({
-        role: i % 2 ? 'assistant' : 'user',
-        content: `turn ${i} ${'x'.repeat(500)}`,
-      })),
-    }, ids);
-    assert.equal(grok.tiny, false);
-    assert.equal(grok.parsed.model, 'x-ai/grok-4.6');
-    const twin = rewriteChatModel({
-      model: 'openzoo-grok-4.6',
-      max_tokens: 2000,
-      messages: Array.from({ length: 20 }, (_, i) => ({
-        role: i % 2 ? 'assistant' : 'user',
-        content: `turn ${i} ${'x'.repeat(500)}`,
-      })),
-    }, ids);
-    assert.equal(twin.parsed.model, 'x-ai/grok-4.6');
   } finally {
     delete process.env.OPENZOO_DEFAULT_MODEL;
   }
@@ -116,9 +96,50 @@ test('every shipped alias id resolves against the live-shaped catalog', async ()
   const merged = augmentModelList({ object: 'list', data: rows });
   const ids = merged.data.map((m) => m.id);
   const quoteable = CATALOG.filter((id) => !id.includes(':batch') && !id.includes(':free'));
-  // quoteable real models + harness aliases + openzoo/auto — no openzoo-* twins
-  assert.equal(merged.data.length, quoteable.length + ALIAS_IDS.length + 1);
-  assert.ok(merged.data.some((m) => m.id === 'openzoo/auto'));
+  // quoteable real models + harness aliases + BARE-NAME twins, derived from the
+  // catalog so `/model deepseek-v4-pro-0813` resolves without that string having
+  // been hand-added to ALIAS_IDS. Computed, not hardcoded: the whole point is
+  // that this set tracks the catalog instead of drifting from it.
+  const taken = new Set([...quoteable, ...ALIAS_IDS]);
+  const bareExpected = [];
+  for (const id of quoteable) {
+    const short = id.includes('/') ? id.split('/').pop() : null;
+    if (!short || taken.has(short)) continue;
+    taken.add(short);
+    bareExpected.push(short);
+  }
+  // ...plus FAMILY shortcuts ('grok', 'deepseek', ...) — computed the same way
+  // augmentModelList computes them, because Claude Code validates /model
+  // against this list only (proven live: the fuzzy per-id probe answered 200
+  // and the client refused the id anyway).
+  const FAMILY_TOKENS = ['gpt', 'claude', 'gemini', 'grok', 'deepseek', 'qwen',
+    'mistral', 'llama', 'glm', 'kimi', 'minimax', 'command', 'nova', 'sonar'];
+  const familyExpected = [];
+  for (const tok of FAMILY_TOKENS) {
+    if (taken.has(tok)) continue;
+    const target = resolveModel(tok, quoteable);
+    if (!target || !quoteable.includes(target)) continue;
+    taken.add(tok);
+    familyExpected.push(tok);
+  }
+  // no auto row, no openzoo-* twins
+  assert.equal(merged.data.length, quoteable.length + ALIAS_IDS.length + bareExpected.length + familyExpected.length);
+  for (const tok of familyExpected) {
+    const row = merged.data.find((m) => m.id === tok);
+    assert.ok(row?.served_by, `family shortcut ${tok} missing or unresolved`);
+  }
+  // The bare name must be present AND point at the real id it came from.
+  for (const short of bareExpected) {
+    const row = merged.data.find((m) => m.id === short);
+    assert.ok(row, `bare alias ${short} missing`);
+    assert.ok(row.served_by && row.served_by.endsWith(`/${short}`), `bare alias ${short} resolves wrong`);
+  }
+  // A real id is never shadowed by a bare twin of some other vendor's row.
+  for (const id of quoteable) {
+    const row = merged.data.find((m) => m.id === id);
+    assert.equal(row.served_by, undefined, `real id ${id} was shadowed by an alias`);
+  }
+  assert.ok(!merged.data.some((m) => m.id === 'openzoo/auto'));
   assert.equal(ids.filter((id) => id.startsWith('openzoo-')).length, 0);
   assert.equal(ids.filter((id) => id.includes(':batch')).length, 0);
   assert.ok(!ids.includes('liquid/lfm-2.5-2.6b:free'));
@@ -154,244 +175,6 @@ test('an openzoo-* twin resolves EXACTLY to the model it was minted from', async
   } finally { delete process.env.OPENZOO_DEFAULT_MODEL; }
 });
 
-// Claude Code auto-mode classifier: 16-token yes/no must never hit the
-// reasoning floor or OPENZOO_DEFAULT_MODEL (that pair turned a classify
-// into a 4000-token Grok/DeepSeek think and timed out).
-
-const CLASSIFY = {
-  model: 'claude-sonnet-5',
-  max_tokens: 16,
-  messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-};
-
-test('isTinyClassify matches the 16-token auto-mode shape', () => {
-  assert.equal(isTinyClassify(CLASSIFY), true);
-  assert.equal(isTinyClassify(Buffer.from(JSON.stringify(CLASSIFY))), true);
-  assert.equal(isTinyClassify({ ...CLASSIFY, max_tokens: 64 }), true);
-  assert.equal(isTinyClassify({ ...CLASSIFY, max_tokens: 256 }), true);
-  assert.equal(isTinyClassify({ ...CLASSIFY, max_tokens: 0 }), false);
-});
-
-test('3c-shaped grok nubs are tiny (max_tokens 128 or 2000 on a 1-2 message body)', () => {
-  const nub128 = { model: 'x-ai/grok-4.6', max_tokens: 128, messages: CLASSIFY.messages };
-  const nub2000 = { model: 'x-ai/grok-4.6', max_tokens: 2000, messages: CLASSIFY.messages };
-  const nubTwo = {
-    model: 'x-ai/grok-4.6',
-    max_tokens: 2000,
-    messages: [
-      { role: 'system', content: 'Be brief.' },
-      { role: 'user', content: 'Is this safe? yes or no.' },
-    ],
-  };
-  assert.equal(isTinyClassify(nub128), true);
-  assert.equal(isTinyClassify(nub2000), true);
-  assert.equal(isTinyClassify(nubTwo), true);
-  for (const body of [nub128, nub2000, nubTwo]) {
-    const out = rewriteChatModel(body, CATALOG);
-    assert.equal(out.tiny, true, `expected tiny for max_tokens=${body.max_tokens}`);
-    assert.equal(out.raised, false);
-    assert.equal(out.parsed.max_tokens, body.max_tokens);
-    assert.equal(out.parsed.model, 'google/gemini-3.7-flash');
-    assert.equal(REASONING_MODEL_RE.test(out.parsed.model), false);
-  }
-});
-
-test('raiseReasoningMaxTokens itself still floors a 16-token grok ask', () => {
-  // The floor is correct for a real reasoning turn. The classify skip is
-  // in rewriteChatModel, which must not call this for a tiny body.
-  const bump = raiseReasoningMaxTokens({ model: 'x-ai/grok-4.6', max_tokens: 16 });
-  assert.equal(bump.raised, true);
-  assert.ok(bump.to >= 4000);
-});
-
-test('tiny max_tokens=16 + grok model does NOT raise', () => {
-  const grok = { model: 'x-ai/grok-4.6', max_tokens: 16, messages: CLASSIFY.messages };
-  const out = rewriteChatModel(grok, CATALOG);
-  assert.equal(out.tiny, true);
-  assert.equal(out.raised, false);
-  assert.equal(out.parsed.max_tokens, 16);
-  assert.equal(REASONING_MODEL_RE.test(out.parsed.model), false);
-});
-
-test('tiny claude-sonnet-5 routes to flash when the catalog has it', () => {
-  const out = rewriteChatModel(CLASSIFY, CATALOG);
-  assert.equal(out.tiny, true);
-  assert.equal(out.parsed.model, 'google/gemini-3.7-flash');
-  assert.equal(out.parsed.max_tokens, 16);
-  assert.equal(out.to, 'google/gemini-3.7-flash');
-});
-
-test('Auto never pins to flash / ling / llama / nemo, even when the body looks tiny', () => {
-  const ids = [
-    ...CATALOG,
-    'inclusionai/ling-2.6-flash',
-    'meta-llama/llama-3.1-8b-instruct',
-    'mistralai/mistral-nemo',
-  ];
-  const banned = [
-    'google/gemini-3.7-flash',
-    'inclusionai/ling-2.6-flash',
-    'meta-llama/llama-3.1-8b-instruct',
-    'mistralai/mistral-nemo',
-  ];
-  const bodies = [
-    {
-      model: 'openzoo/auto',
-      max_tokens: 16,
-      messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-    },
-    {
-      model: 'openzoo/auto',
-      max_tokens: 16384,
-      messages: [{ role: 'user', content: 'Classify this task in one word.' }],
-    },
-    {
-      model: 'openzoo/auto',
-      max_tokens: 2000,
-      messages: Array.from({ length: 8 }, (_, i) => ({
-        role: i % 2 ? 'assistant' : 'user',
-        content: `turn ${i} ${'please review this function '.repeat(20)}`,
-      })),
-    },
-    {
-      model: 'auto',
-      max_tokens: 16,
-      messages: [{ role: 'user', content: 'yes or no' }],
-    },
-  ];
-  assert.equal(isTinyClassify(bodies[0]), true);
-  assert.equal(isTinyClassify(bodies[1]), true);
-  assert.equal(isTinyClassify(bodies[2]), false);
-  for (const body of bodies) {
-    const out = rewriteChatModel(body, ids);
-    assert.equal(out.auto, true, JSON.stringify(body.model));
-    assert.equal(out.tiny, false);
-    assert.equal(out.to, 'openzoo/auto');
-    assert.equal(out.parsed.model, 'openzoo/auto');
-    assert.equal(out.raised, false);
-    assert.equal(out.parsed.max_tokens, body.max_tokens);
-    for (const id of banned) assert.notEqual(out.parsed.model, id, id);
-  }
-  const nonAuto = rewriteChatModel(CLASSIFY, ids);
-  assert.equal(nonAuto.tiny, true);
-  assert.equal(nonAuto.parsed.model, 'google/gemini-3.7-flash');
-});
-
-test('fat grok chat (max_tokens 2000+ and a long transcript) still raises to >=4000', () => {
-  const grok = {
-    model: 'x-ai/grok-4.6',
-    max_tokens: 2000,
-    messages: Array.from({ length: 20 }, (_, i) => ({
-      role: i % 2 ? 'assistant' : 'user',
-      content: `turn ${i} ${'x'.repeat(2000)}`,
-    })),
-  };
-  assert.equal(isTinyClassify(grok), false);
-  const bump = raiseReasoningMaxTokens(grok);
-  assert.equal(bump.raised, true);
-  assert.ok(bump.to >= 4000, `expected floor >=4000, got ${bump.to}`);
-  const out = rewriteChatModel(grok, CATALOG);
-  assert.equal(out.tiny, false);
-  assert.equal(out.raised, true);
-  assert.ok(out.parsed.max_tokens >= 4000);
-  assert.equal(out.parsed.model, 'x-ai/grok-4.6');
-});
-
-test('OPENZOO_DEFAULT_MODEL does not capture a tiny classify', () => {
-  process.env.OPENZOO_DEFAULT_MODEL = 'x-ai/grok-4.6';
-  try {
-    const out = rewriteChatModel(CLASSIFY, CATALOG);
-    assert.equal(out.tiny, true);
-    assert.notEqual(out.parsed.model, 'x-ai/grok-4.6');
-    assert.equal(out.parsed.model, 'google/gemini-3.7-flash');
-    assert.equal(out.parsed.max_tokens, 16);
-    // A real rewrite still honours the override.
-    const fatMsgs = Array.from({ length: 20 }, (_, i) => ({
-      role: i % 2 ? 'assistant' : 'user',
-      content: `turn ${i} ${'x'.repeat(500)}`,
-    }));
-    const chat = rewriteChatModel({ model: 'gpt-4o', max_tokens: 2000, messages: fatMsgs }, CATALOG);
-    assert.equal(chat.tiny, false);
-    assert.equal(chat.parsed.model, 'x-ai/grok-4.6');
-    assert.ok(chat.parsed.max_tokens >= 4000);
-  } finally {
-    delete process.env.OPENZOO_DEFAULT_MODEL;
-  }
-});
-
-test('pickClassifierModel prefers env, then flash, then haiku, then first non-reasoner', () => {
-  assert.equal(pickClassifierModel(CATALOG), 'google/gemini-3.7-flash');
-  assert.equal(pickClassifierModel(['x-ai/grok-4.6', 'anthropic/claude-haiku-4.5']), 'anthropic/claude-haiku-4.5');
-  assert.equal(pickClassifierModel(['x-ai/grok-4.6', 'deepseek/deepseek-v4-pro-0813', 'qwen/qwen3.8-2.4t-a95b']), 'qwen/qwen3.8-2.4t-a95b');
-  assert.equal(pickClassifierModel(['x-ai/grok-4.6', 'deepseek/deepseek-v4-pro-0813']), null);
-  assert.equal(pickClassifierModel(CATALOG, 'nvidia/nemotron-3.5-lightning'), 'nvidia/nemotron-3.5-lightning');
-  process.env.OPENZOO_CLASSIFIER_MODEL = 'bytedance-seed/seed-2-1-turbo';
-  try {
-    assert.equal(pickClassifierModel(CATALOG), 'bytedance-seed/seed-2-1-turbo');
-  } finally {
-    delete process.env.OPENZOO_CLASSIFIER_MODEL;
-  }
-});
-
-// opus-5 is openzoo's default session model. HEAVY_RE matches `opus`, but
-// pickClassifierModel used to skip only REASONING_MODEL_RE, so a catalog of
-// [opus-5, grok] returned opus-5 as "first non-reasoner". rewriteChatModel
-// then did `(picked) || from` and a catalog miss left the classify on opus-5.
-// AUTO's classify timeout hard-blocks Bash ("cannot determine the safety").
-
-const OPUS5 = 'anthropic/claude-opus-5';
-const OPUS_CLASSIFY = {
-  model: OPUS5,
-  max_tokens: 16,
-  messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-};
-const OPUS_ONLY = [OPUS5, 'x-ai/grok-4.6', 'deepseek/deepseek-v4-pro-0813'];
-
-function assertClassifyNotHardBlocked(out, { maxTokens = 16 } = {}) {
-  assert.equal(out.tiny, true);
-  assert.equal(out.raised, false);
-  assert.equal(out.parsed.max_tokens, maxTokens);
-  assert.notEqual(out.parsed.model, OPUS5);
-  assert.equal(/opus/i.test(out.parsed.model), false);
-  assert.equal(REASONING_MODEL_RE.test(out.parsed.model), false);
-  // A 4000-token reasoning floor on this body is what AUTO times out on.
-  const floor = raiseReasoningMaxTokens(out.parsed);
-  assert.equal(floor.raised, false, 'shipped classify body must not hit the reasoning floor');
-}
-
-test('pickClassifierModel never returns opus-5 as first non-reasoner', () => {
-  assert.equal(pickClassifierModel(OPUS_ONLY), null);
-  assert.equal(pickClassifierModel([OPUS5]), null);
-  assert.equal(pickClassifierModel([OPUS5, 'anthropic/claude-opus-5-fast', 'x-ai/grok-4.6']), null);
-});
-
-test('opus-5 AUTO classify never stays on opus-5 (full catalog, opus-only, catalog miss)', () => {
-  const catalogs = [CATALOG, OPUS_ONLY, []];
-  for (const ids of catalogs) {
-    const out = rewriteChatModel(OPUS_CLASSIFY, ids);
-    assertClassifyNotHardBlocked(out);
-    assert.equal(out.from, OPUS5);
-  }
-  const withFlash = rewriteChatModel(OPUS_CLASSIFY, CATALOG);
-  assert.equal(withFlash.parsed.model, 'google/gemini-3.7-flash');
-  const noFlash = rewriteChatModel(OPUS_CLASSIFY, OPUS_ONLY);
-  assert.equal(noFlash.parsed.model, 'google/gemini-3.7-flash');
-  const miss = rewriteChatModel(OPUS_CLASSIFY, []);
-  assert.equal(miss.parsed.model, 'google/gemini-3.7-flash');
-});
-
-test('opus-5 AUTO classify ignores OPENZOO_DEFAULT_MODEL and does not raise', () => {
-  process.env.OPENZOO_DEFAULT_MODEL = OPUS5;
-  try {
-    for (const ids of [CATALOG, OPUS_ONLY, []]) {
-      const out = rewriteChatModel(OPUS_CLASSIFY, ids);
-      assertClassifyNotHardBlocked(out);
-      assert.notEqual(out.parsed.model, process.env.OPENZOO_DEFAULT_MODEL);
-    }
-  } finally {
-    delete process.env.OPENZOO_DEFAULT_MODEL;
-  }
-});
 
 test('bare Anthropic classifier ids always alias to a priced anthropic/ twin', () => {
   // Fly x402-tokens 500s `claude-opus-5` ("unknown model") and 402s the twin.
@@ -420,56 +203,6 @@ test('bare Anthropic classifier ids always alias to a priced anthropic/ twin', (
     }
   }
 });
-
-test('non-tiny /v1/messages claude-opus-5 rewrites off the bare id', () => {
-  const fat = {
-    model: 'claude-opus-5',
-    max_tokens: 2000,
-    messages: Array.from({ length: 20 }, (_, i) => ({
-      role: i % 2 ? 'assistant' : 'user',
-      content: `turn ${i} ${'x'.repeat(500)}`,
-    })),
-  };
-  assert.equal(isTinyClassify(fat), false);
-  for (const ids of [CATALOG, [...CATALOG, 'anthropic/claude-opus-5'], [], ['claude-opus-5']]) {
-    const out = rewriteChatModel(fat, ids);
-    assert.equal(out.tiny, false);
-    assert.notEqual(out.parsed.model, 'claude-opus-5');
-    assert.equal(out.parsed.model.includes('/'), true, `expected vendor-prefixed id, got ${out.parsed.model}`);
-  }
-  const withTwin = rewriteChatModel(fat, [...CATALOG, 'anthropic/claude-opus-5']);
-  assert.equal(withTwin.parsed.model, 'anthropic/claude-opus-5');
-});
-
-test('tiny classify on bare claude-opus-5 still pins to flash, never the bare id', () => {
-  const body = {
-    model: 'claude-opus-5',
-    max_tokens: 16,
-    messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-  };
-  for (const ids of [CATALOG, [], ['claude-opus-5', 'anthropic/claude-opus-5']]) {
-    const out = rewriteChatModel(body, ids);
-    assertClassifyNotHardBlocked(out);
-    assert.notEqual(out.parsed.model, 'claude-opus-5');
-  }
-});
-
-test('Anthropic Messages opus-5 classify is pinned off opus-5 after translate', () => {
-  // Claude Code speaks /v1/messages; proxy converts then rewriteChatModel.
-  const inbound = {
-    model: OPUS5,
-    max_tokens: 16,
-    system: 'Reply yes or no.',
-    messages: [{ role: 'user', content: 'Is this Bash command safe?' }],
-  };
-  const converted = anthropicToOpenAI(inbound);
-  assert.equal(isTinyClassify(converted), true);
-  for (const ids of [CATALOG, OPUS_ONLY, []]) {
-    const out = rewriteChatModel(converted, ids);
-    assertClassifyNotHardBlocked(out);
-  }
-});
-
 
 // Mock of GET {OPENZOO_API_BASE}/v1/models (live OpenRouter catalog).
 // Not a product "33-item" list — the real catalog is whatever the gateway
@@ -571,31 +304,27 @@ test('publishModelList keeps quoteable zoo ids, not a single opus-5 and not clon
   assert.equal(published.data.find((m) => m.id === 'x-ai/grok-4.6').display_name, 'grok-4.6 (x-ai)');
   assert.equal(displayNameFor('anthropic/claude-opus-5'), 'claude-opus-5 (anthropic)');
   assert.equal(published.object, 'list');
-  assert.ok(ids.includes('openzoo/auto'));
+  assert.ok(!ids.includes('openzoo/auto'));
   assert.ok(ALIAS_IDS.every((id) => ids.includes(id)));
   assert.ok(ids.includes('claude-opus-5'));
   assert.ok(ids.includes('claude-opus-5-fast'));
   assert.ok(ids.includes('claude-3-5-opus'));
 });
 
-test('anthropicModelList is the quoteable catalog in Anthropic shape (Claude Code reads id + display_name)', () => {
+test('anthropicModelList is a short honest picker (Claude Code reads id + display_name)', () => {
   const shaped = anthropicModelList(zooPayload());
-  const published = publishModelList(zooPayload(), { aliases: false });
   const ids = shaped.data.map((m) => m.id);
-  assert.ok(shaped.data.length > 4, `picker must not cap at 4 Claude ids, got ${ids.join(', ')}`);
-  assert.equal(ids[0], 'openzoo/auto');
-  assert.ok(ids.includes('google/gemini-3.7-flash'), 'OpenRouter ids must be selectable');
-  assert.ok(ids.includes('x-ai/grok-4.6'));
-  assert.ok(ids.includes('openai/gpt-5.5'));
+  assert.ok(shaped.data.length > 1);
+  assert.ok(shaped.data.length <= 12, `Claude picker should be short, got ${ids.join(', ')}`);
   assert.ok(ids.includes('anthropic/claude-opus-5'));
   assert.ok(ids.includes('anthropic/claude-sonnet-5'));
   assert.ok(ids.includes('anthropic/claude-haiku-4.5'));
   assert.ok(ids.includes('anthropic/claude-fable-5'));
+  assert.ok(ids.includes('x-ai/grok-4.6'));
+  assert.ok(ids.includes('google/gemini-3.7-flash'));
   assert.ok(ids.includes('deepseek/deepseek-v4-pro-0813'));
   assert.ok(ids.includes('qwen/qwen3.8-2.4t-a95b'));
-  for (const id of ZOO_CATALOG) assert.ok(ids.includes(id), `missing ${id}`);
-  assert.equal(ids.length, published.data.length);
-  assert.deepEqual(ids.slice().sort(), published.data.map((m) => m.id).sort());
+  assert.ok(!ids.includes('openzoo/auto'));
   assert.ok(!ids.includes('anthropic/claude-opus-5:batch'));
   assert.ok(!ids.includes('openzoo-claude-fable-5'));
   assert.ok(!ids.includes('gpt-4o'));
@@ -605,13 +334,12 @@ test('anthropicModelList is the quoteable catalog in Anthropic shape (Claude Cod
   for (const row of shaped.data) {
     assert.equal(row.type, 'model');
     assert.ok(row.display_name);
-    assert.ok(!('object' in row), 'Anthropic shape is type/id/display_name, not OpenAI object');
   }
   const grok = shaped.data.find((m) => m.id === 'x-ai/grok-4.6');
   assert.equal(grok.display_name, 'grok-4.6 (x-ai)');
   assert.ok(!/^claude-/.test(grok.id));
-  const gemini = shaped.data.find((m) => m.id === 'google/gemini-3.7-flash');
-  assert.equal(gemini.display_name, 'gemini-3.7-flash (google)');
+  const picked = pickClaudePickerRows(publishModelList(zooPayload(), { aliases: false }).data);
+  assert.deepEqual(picked.map((m) => m.id), ids);
 });
 
 test('applyClaudeCodeCatalogEnv opts Claude Code into GET /v1/models discovery', async () => {
@@ -644,15 +372,37 @@ test('claudeZooEnv is the openzoo claude writer: gateway token, no Anthropic API
     HOME: '/tmp',
   }, { port: 8402 });
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
-  assert.equal(env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8402/v1');
+  assert.equal(env.ANTHROPIC_BASE_URL, 'http://localhost:8402/v1');
   assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'sk-openzoo');
-  assert.equal(env.DISABLE_COMPACT, '1');
-  assert.equal(env.DISABLE_AUTO_COMPACT, '1');
-  assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1000000');
+  // Compaction stays ON by default — launch.js measured a 20-call, $13.86
+  // session at 1.0159x direct with it off. Only OPENZOO_UNBOUNDED_CONTEXT=1
+  // restores the old unbounded settings.
+  assert.equal(env.DISABLE_COMPACT, undefined);
+  assert.equal(env.DISABLE_AUTO_COMPACT, undefined);
+  const unbounded = claudeZooEnv({ PATH: '/usr/bin', HOME: '/tmp', OPENZOO_UNBOUNDED_CONTEXT: '1' }, { port: 8402 });
+  assert.equal(unbounded.DISABLE_COMPACT, '1');
+  assert.equal(unbounded.DISABLE_AUTO_COMPACT, '1');
+  // Same gate: the raised ceiling only goes with the unbounded opt-in.
+  assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
+  assert.equal(unbounded.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1000000');
   assert.match(env.PATH, /\/usr\/bin/);
   const dirs = claudeCodeBinDirs('/Users/x');
   assert.ok(dirs.some((d) => d.endsWith('/.local/bin')));
-  assert.equal(resolveClaudeCli({ PATH: '/no/such/claude-bin', OPENZOO_CLAUDE_PATH_ONLY: '1' }), null);
+  // A BOGUS PATH MUST NOT PRODUCE A BOGUS RESOLUTION — that is the real claim.
+  //
+  // This asserted `null`, which only held on a machine with no Claude Code
+  // installed: claudeCodeBinDirs() probes ~/.local/bin, /opt/homebrew/bin and
+  // /usr/local/bin BEFORE $PATH (deliberately — see resolveClaudeCli), and
+  // those are absolute, so no env stub can hide them. On any dev box that had
+  // `claude` the suite failed for a reason that was never a defect.
+  const resolved = resolveClaudeCli({ PATH: '/no/such/claude-bin' });
+  if (resolved !== null) {
+    assert.ok(
+      claudeCodeBinDirs().some((d) => resolved.startsWith(`${d}/`)),
+      `resolved ${resolved}, which is not one of the known bin dirs`,
+    );
+    assert.ok(!resolved.startsWith('/no/such/claude-bin'), 'resolved out of the bogus PATH');
+  }
 });
 
 test('GET /v1/models (OpenAI + Claude-shaped) returns the mocked zoo catalog, not opus-5-only', async () => {
@@ -685,13 +435,11 @@ test('GET /v1/models (OpenAI + Claude-shaped) returns the mocked zoo catalog, no
     'x-app': 'cli',
   });
   const cids = shaped.data.map((m) => m.id);
-  assert.equal(cids[0], 'openzoo/auto');
   assert.ok(cids.includes('x-ai/grok-4.6'), 'Claude-shaped list must keep grok, not filter to claude-*');
-  assert.ok(cids.includes('google/gemini-3.7-flash'));
   assert.ok(cids.includes('deepseek/deepseek-v4-pro-0813'));
-  assert.ok(cids.includes('openai/gpt-5.5'));
-  assert.ok(cids.length > 4, `must be the quoteable catalog, not 4 Claude rows (${cids.join(', ')})`);
-  assert.ok(cids.length >= ZOO_CATALOG.length);
+  assert.ok(!cids.includes('openzoo/auto'));
+  assert.ok(cids.length > 1);
+  assert.ok(cids.length <= 12);
   assert.equal(fakeClaudeAliases(cids).length, 0);
   assert.equal(shaped.data.find((m) => m.id === 'x-ai/grok-4.6').type, 'model');
 });
@@ -699,7 +447,7 @@ test('GET /v1/models (OpenAI + Claude-shaped) returns the mocked zoo catalog, no
 // Sidecar /v1/messages: Claude Code's classifier POSTs model=claude-opus-5.
 // Fly 500s that bare id. The proxy must rewrite before the request leaves.
 
-test('POST /v1/messages model=claude-opus-5 does not 500 unavailable', async (t) => {
+test('POST /v1/messages is forwarded byte-for-byte (passthrough shim)', async (t) => {
   const http = await import('node:http');
   const os = await import('node:os');
   const path = await import('node:path');
@@ -707,7 +455,7 @@ test('POST /v1/messages model=claude-opus-5 does not 500 unavailable', async (t)
   const { config } = await import('../lib/config.js');
   const { resetZooModelIdsCache } = await import('../lib/models.js');
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-opus5-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-pass-'));
   const prev = {
     apiBase: config.apiBase,
     port: config.port,
@@ -721,43 +469,24 @@ test('POST /v1/messages model=claude-opus-5 does not 500 unavailable', async (t)
   config.walletPath = path.join(tmp, 'wallet.json');
 
   const seen = [];
-  const catalog = {
-    object: 'list',
-    data: [
-      { id: 'anthropic/claude-opus-5', object: 'model' },
-      { id: 'anthropic/claude-opus-5-fast', object: 'model' },
-      { id: 'anthropic/claude-sonnet-5', object: 'model' },
-      { id: 'google/gemini-3.7-flash', object: 'model' },
-    ],
-  };
-  const completion = {
-    id: 'chatcmpl-test',
-    object: 'chat.completion',
-    choices: [{ index: 0, message: { role: 'assistant', content: 'yes' }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 8, completion_tokens: 1 },
-  };
-
   const up = await new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       if (req.method === 'GET' && req.url.split('?')[0] === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(catalog));
+        res.end(JSON.stringify({ object: 'list', data: [pricedRow('anthropic/claude-opus-5')] }));
         return;
       }
       let buf = '';
       req.on('data', (c) => { buf += c; });
       req.on('end', () => {
-        let body = {};
-        try { body = JSON.parse(buf || '{}'); } catch { body = {}; }
-        seen.push({ path: req.url, model: body.model });
-        const bare = String(body.model || '');
-        if (!bare.includes('/') && /^claude-/i.test(bare)) {
-          res.writeHead(500, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: `unknown model ${bare}` }));
-          return;
-        }
+        seen.push({ path: req.url.split('?')[0], raw: buf });
+        // Anthropic-shaped answer — the backend speaks /v1/messages natively.
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ...completion, model: body.model }));
+        res.end(JSON.stringify({
+          id: 'msg_test', type: 'message', role: 'assistant',
+          content: [{ type: 'text', text: 'yes' }],
+          model: JSON.parse(buf || '{}').model, stop_reason: 'end_turn',
+        }));
       });
     });
     server.listen(0, '127.0.0.1', () => resolve(server));
@@ -792,127 +521,110 @@ test('POST /v1/messages model=claude-opus-5 does not 500 unavailable', async (t)
   });
 
   const port = proxy.server.address().port;
-  const post = (model, extra = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+  const body = JSON.stringify({
+    model: 'claude-opus-5',
+    max_tokens: 32000,
+    messages: [{ role: 'user', content: 'continue the task' }],
+  });
+  const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify({
-      model,
-      max_tokens: 16,
-      messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-      ...extra,
-    }),
+    body,
   });
+  const text = await r.text();
+  assert.equal(r.status, 200, `expected 200, got ${r.status} ${text}`);
+  assert.match(text, /yes/);
 
-  for (const id of ['claude-opus-5', 'claude-opus-5-fast', 'claude-3-5-opus', 'claude-opus-5[1m]']) {
-    const r = await post(id);
-    const text = await r.text();
-    assert.notEqual(r.status, 500, `${id} must not 500: ${text}`);
-    assert.doesNotMatch(text, /unknown model|temporarily unavailable/i);
-    assert.equal(r.status, 200, `${id} expected 200, got ${r.status} ${text}`);
-    const msg = JSON.parse(text);
-    const content = msg.content ?? msg.choices?.[0]?.message?.content;
-    assert.match(JSON.stringify(content), /yes/, `body: ${text}`);
-  }
+  // THE CONTRACT: the path is preserved and the body reaches the backend
+  // byte-for-byte — no model rewrite, no classify pin, no translation.
+  const forwarded = seen.filter(request => request.path === '/v1/messages');
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].raw, body);
 
-  const forwarded = seen.filter((h) => h.model != null);
-  assert.ok(forwarded.length >= 1, `expected an upstream POST, got ${JSON.stringify(seen)}`);
-  for (const hit of forwarded) {
-    assert.ok(String(hit.model).includes('/'), `upstream must not see a bare Anthropic id: ${hit.model}`);
-    assert.notEqual(hit.model, 'claude-opus-5');
-    assert.notEqual(hit.model, 'claude-opus-5-fast');
-    assert.notEqual(hit.model, 'claude-3-5-opus');
-  }
-  // Tiny classify pins to flash; that is a live priced id, not the bare one.
-  assert.ok(forwarded.some((h) => h.model === 'google/gemini-3.7-flash'));
-
+  // Alias probes still answer so harnesses validate their configured id.
   const probe = await fetch(`http://127.0.0.1:${port}/v1/models/claude-opus-5`);
   assert.equal(probe.status, 200);
   assert.equal((await probe.json()).id, 'claude-opus-5');
-
-  // Non-tiny chat with the same bare id must also rewrite (not only classify).
-  const fat = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify({
-      model: 'claude-opus-5',
-      max_tokens: 2000,
-      messages: Array.from({ length: 20 }, (_, i) => ({
-        role: i % 2 ? 'assistant' : 'user',
-        content: `turn ${i} ${'x'.repeat(500)}`,
-      })),
-    }),
-  });
-  const fatText = await fat.text();
-  assert.equal(fat.status, 200, `fat claude-opus-5 expected 200, got ${fat.status} ${fatText}`);
-  const last = seen[seen.length - 1];
-  assert.equal(last.model, 'anthropic/claude-opus-5');
 });
 
-test('POST openzoo/auto stays openzoo/auto upstream; 429 does not local-fallback', async (t) => {
-  const http = await import('node:http');
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const fs = await import('node:fs');
-  const { config } = await import('../lib/config.js');
-  const { resetZooModelIdsCache } = await import('../lib/models.js');
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-auto-pass-'));
-  const prev = {
-    apiBase: config.apiBase,
-    port: config.port,
-    walletPath: config.walletPath,
-    noTopup: process.env.OPENZOO_NO_AUTOTOPUP,
-    sessionPath: process.env.OPENZOO_SESSION_PATH,
-  };
-  process.env.OPENZOO_NO_AUTOTOPUP = '1';
-  process.env.OPENZOO_NO_OPEN = '1';
-  process.env.OPENZOO_SESSION_PATH = path.join(tmp, 'session.json');
-  config.walletPath = path.join(tmp, 'wallet.json');
-
-  const seen = [];
-  const catalog = {
-    object: 'list',
-    data: [
-      { id: 'google/gemini-3.7-flash', object: 'model', pricing: { prompt: 1e-7, completion: 4e-7 } },
-      { id: 'inclusionai/ling-2.6-flash', object: 'model', pricing: { prompt: 1e-7, completion: 4e-7 } },
-      { id: 'meta-llama/llama-3.1-8b-instruct', object: 'model', pricing: { prompt: 1e-7, completion: 4e-7 } },
-      { id: 'mistralai/mistral-nemo', object: 'model', pricing: { prompt: 1e-7, completion: 4e-7 } },
-      { id: 'x-ai/grok-4.6', object: 'model', pricing: { prompt: 1e-6, completion: 2e-6 } },
-    ],
-  };
-  const completion = {
-    id: 'chatcmpl-auto',
-    object: 'chat.completion',
-    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 8, completion_tokens: 1 },
-  };
-  const banned = [
-    'google/gemini-3.7-flash',
+test('Auto aliases pass through untouched — Fly owns classification and retry', async () => {
+  const ids = [
+    ...CATALOG,
     'inclusionai/ling-2.6-flash',
     'meta-llama/llama-3.1-8b-instruct',
     'mistralai/mistral-nemo',
   ];
+  process.env.OPENZOO_DEFAULT_MODEL = 'x-ai/grok-4.6';
+  try {
+    for (const alias of ['openzoo/auto', 'openzoo-auto', 'auto', 'AUTO']) {
+      assert.equal(resolveModel(alias, ids), null, `${alias} must not be resolved locally`);
+      assert.equal(unopenrouter(alias, ids), null, `${alias} must not be treated as a vendor id`);
+    }
+  } finally {
+    delete process.env.OPENZOO_DEFAULT_MODEL;
+  }
 
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { dirname, join } = await import('node:path');
+  const modelsSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../lib/models.js'), 'utf8');
+  const proxySrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../lib/proxy.js'), 'utf8');
+  // No sidecar Auto classifier, tiny-classify pin, or local 429 fallback chain.
+  assert.doesNotMatch(modelsSrc, /export function rewriteChatModel/);
+  assert.doesNotMatch(proxySrc, /routeChatBody\s*\(/);
+  assert.doesNotMatch(proxySrc, /rewriteChatModel/);
+  assert.doesNotMatch(proxySrc, /fallbackChain\s*\(/);
+});
+
+test('POST /v1/chat/completions passes openzoo/auto through untouched (Fly classifies)', async (t) => {
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fs = await import('node:fs');
+  const { config } = await import('../lib/config.js');
+  const { resetZooModelIdsCache } = await import('../lib/models.js');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oz-auto-'));
+  const prev = {
+    apiBase: config.apiBase,
+    port: config.port,
+    walletPath: config.walletPath,
+    noTopup: process.env.OPENZOO_NO_AUTOTOPUP,
+    sessionPath: process.env.OPENZOO_SESSION_PATH,
+  };
+  process.env.OPENZOO_NO_AUTOTOPUP = '1';
+  process.env.OPENZOO_NO_OPEN = '1';
+  process.env.OPENZOO_SESSION_PATH = path.join(tmp, 'session.json');
+  config.walletPath = path.join(tmp, 'wallet.json');
+
+  const seen = [];
   const up = await new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       if (req.method === 'GET' && req.url.split('?')[0] === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(catalog));
+        res.end(JSON.stringify({
+          object: 'list',
+          data: [
+            pricedRow('openzoo/auto'),
+            pricedRow('x-ai/grok-4.6'),
+            pricedRow('google/gemini-3.7-flash'),
+            pricedRow('inclusionai/ling-2.6-flash'),
+          ],
+        }));
         return;
       }
       let buf = '';
       req.on('data', (c) => { buf += c; });
       req.on('end', () => {
-        let body = {};
-        try { body = JSON.parse(buf || '{}'); } catch { body = {}; }
-        seen.push({ path: req.url, model: body.model, max_tokens: body.max_tokens });
-        if (/rate.?limit/i.test(JSON.stringify(body.messages || []))) {
-          res.writeHead(429, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'rate limited' } }));
-          return;
-        }
+        seen.push({ path: req.url.split('?')[0], raw: buf });
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ...completion, model: body.model }));
+        res.end(JSON.stringify({
+          id: 'chatcmpl_test', object: 'chat.completion', created: 1,
+          model: JSON.parse(buf || '{}').model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
       });
     });
     server.listen(0, '127.0.0.1', () => resolve(server));
@@ -947,72 +659,40 @@ test('POST openzoo/auto stays openzoo/auto upstream; 429 does not local-fallback
   });
 
   const port = proxy.server.address().port;
-  const postChat = (body) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+  const body = JSON.stringify({
+    model: 'openzoo/auto',
+    max_tokens: 16,
+    messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
+  });
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body,
   });
+  const text = await r.text();
+  assert.equal(r.status, 200, `expected 200, got ${r.status} ${text}`);
 
-  const cases = [
-    {
-      model: 'openzoo/auto',
-      max_tokens: 2000,
-      messages: Array.from({ length: 8 }, (_, i) => ({
-        role: i % 2 ? 'assistant' : 'user',
-        content: `turn ${i} ${'please review this function '.repeat(20)}`,
-      })),
-    },
-    {
-      model: 'openzoo/auto',
-      max_tokens: 16,
-      messages: [{ role: 'user', content: 'Is this command safe? Reply yes or no.' }],
-    },
-    {
-      model: 'openzoo/auto',
-      max_tokens: 16384,
-      messages: [{ role: 'user', content: 'Classify this task in one word.' }],
-    },
-  ];
+  const forwarded = seen.filter(request => request.path === '/v1/chat/completions' && request.raw === body);
+  assert.equal(forwarded.length, 1, 'auto request must reach the backend exactly once and byte-for-byte');
+  assert.equal(JSON.parse(forwarded[0].raw).model, 'openzoo/auto');
+});
 
-  for (const body of cases) {
-    const before = seen.length;
-    const r = await postChat(body);
-    const text = await r.text();
-    assert.equal(r.status, 200, `auto ${body.max_tokens} expected 200, got ${r.status} ${text}`);
-    const hits = seen.slice(before).filter((h) => h.model != null);
-    assert.ok(hits.length >= 1, `expected upstream POST for max_tokens=${body.max_tokens}`);
-    for (const hit of hits) {
-      assert.equal(hit.model, 'openzoo/auto', JSON.stringify(hit));
-      for (const id of banned) assert.notEqual(hit.model, id);
-    }
-  }
+test('unopenrouter: a vendor-prefixed id becomes the bare door id when the catalog serves it', () => {
+  const ids = ['grok-4.3', 'claude-sonnet-5', 'x-ai/grok-4.6', 'openzoo/auto'];
+  assert.equal(resolveModel('x-ai/grok-4.3', ids), 'grok-4.3');
+  assert.equal(resolveModel('anthropic/claude-sonnet-5', ids), 'claude-sonnet-5');
+  assert.equal(unopenrouter('x-ai/grok-4.6', ids), null);      // no bare row: untouched
+  assert.equal(unopenrouter('openzoo/auto', ids), null);       // router alias is not a vendor
+  assert.equal(unopenrouter('openzoo-opus-5', ids), null);     // twins are not vendors
+  process.env.OPENZOO_UNOPENROUTER = '1';
+  assert.equal(unopenrouter('x-ai/grok-4.6', ids), 'grok-4.6');
+  process.env.OPENZOO_UNOPENROUTER = '0';
+  assert.equal(unopenrouter('x-ai/grok-4.3', ids), null);
+  delete process.env.OPENZOO_UNOPENROUTER;
+});
 
-  const namedBefore = seen.length;
-  const named = await postChat({
-    model: 'x-ai/grok-4.6',
-    max_tokens: 2000,
-    messages: Array.from({ length: 8 }, (_, i) => ({
-      role: i % 2 ? 'assistant' : 'user',
-      content: `turn ${i} ${'please review this function '.repeat(20)}`,
-    })),
-  });
-  assert.equal(named.status, 200, await named.text());
-  const namedHits = seen.slice(namedBefore).filter((h) => h.model != null);
-  assert.ok(namedHits.length >= 1);
-  for (const hit of namedHits) {
-    assert.equal(hit.model, 'x-ai/grok-4.6');
-    for (const id of banned) assert.notEqual(hit.model, id);
-  }
-
-  const before429 = seen.length;
-  const limited = await postChat({
-    model: 'openzoo/auto',
-    max_tokens: 256,
-    messages: [{ role: 'user', content: 'please rate-limit this Auto turn' }],
-  });
-  assert.equal(limited.status, 429, await limited.text());
-  const after429 = seen.slice(before429).filter((h) => h.model != null);
-  assert.equal(after429.length, 1, `429 must not local-fallback Auto: ${JSON.stringify(after429)}`);
-  assert.equal(after429[0].model, 'openzoo/auto');
-  for (const id of banned) assert.notEqual(after429[0].model, id);
+test('unopenrouter maps z-ai/glm-5.2 onto the door spelling zai-org/GLM-5.2', () => {
+  const ids = ['zai-org/GLM-5.2', 'grok-4.6'];
+  assert.equal(unopenrouter('z-ai/glm-5.2', ids), 'zai-org/GLM-5.2');
+  assert.equal(resolveModel('z-ai/glm-5.2', ids), 'zai-org/GLM-5.2');
 });

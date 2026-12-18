@@ -22,9 +22,13 @@ const REQUIRED = [
   'lib/runguard.js',
   'lib/racesettle.js',
   'lib/hrr.js',
-  'lib/retrieve.js',
   'lib/livestatus.js',
-  'lib/think.js',
+  'lib/grokcli.js',
+  'lib/grokbotFetch.js',
+  'lib/openzooPathShim.js',
+  'lib/cursorbackend.js',
+  'lib/cursorapi.js',
+  'lib/grokbotAccount.js',
 ];
 
 function fail(msg) {

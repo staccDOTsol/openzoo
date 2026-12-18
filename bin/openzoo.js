@@ -89,6 +89,30 @@ const HELP = `openzoo — local x402-paying proxy + MCP server for openzoo.fun
 usage:
   npx openzoo            start the proxy: http://localhost:8402/v1 (keyless) PLUS a
                          public HTTPS url for cloud IDEs (key required, printed at start)
+  npx openzoo bot             Grok Bot.app on the zoo. Starts :8402 + aiserver on
+                              :8443, then launches the app with
+                              CURSOR_API_BASE_URL=https://127.0.0.1:8443
+                              (no sudo, no /etc/hosts). Leave it running.
+                              After a reboot the login item comes back without
+                              that env — bot bounces it so send works. Already-
+                              hijacked sessions are left alone.
+                              Missing Grok Bot is fetched from the grokbot-v*
+                              multiarch GitHub release (vendor feed fallback).
+                              --quit force bounce · --no-quit never bounce
+                              --no-fetch  do not download Grok Bot if missing
+                              --daemon / -d  fork the sidecar to background
+                                         (pid ~/.openzoo/bot.pid, log bot.log)
+                                         then launch Grok Bot. Needed from the
+                                         OpenZoo Bot AppImage so this process
+                                         is not the GUI.
+                              --stop  kill the --daemon sidecar
+                              --verbose  print every request the app makes
+                                         (default is quiet: milestones + problems)
+                              --web serve the renderer in a browser instead of
+                              launching the .app (http://127.0.0.1:4174)
+  npx openzoo web             Grok Bot renderer in the browser. Same hijack as
+                              bot (proxy :8402 + aiserver :8443) but no Electron.
+                              --no-open skip launching a tab
   npx openzoo cursor [dir]    start proxy+tunnel, write MCP config + every model
                               into the picker, and LAUNCH Cursor on [dir]
                               (defaults to the current directory; ~ works;
@@ -102,15 +126,10 @@ usage:
                                          only "Auto". Undo: npx openzoo unblock
   npx openzoo vscode [path]   same, for VS Code
   npx openzoo editor [path]   whichever is installed (Cursor wins if both)
-  npx openzoo claude [args]       launch openzoo-claude on the zoo (x402 per turn);
-                                  installs via npx -y openzoo-claude if needed;
-                                  --desktop for the Anthropic app
+  npx openzoo claude [dir]        Claude Code CLI on the zoo (x402 per turn); --desktop for the app
+                                          by default, --terminal for the Claude Code CLI
   npx openzoo launch <cmd> [args]   launch a TERMINAL Messages API client
                                     (claude, aider...) already pointed at the zoo
-  npx openzoo grokbot         KEEP Grok Bot's UI, serve YOUR RunPod box under it:
-                              spawns a CPU box, MITMs api2.cursor.sh, and answers
-                              EnsureSandBox with your box instead of a cursorvm pod.
-                              Inference x402-paid; needs RUNPOD_API_KEY + sudo.
   npx openzoo grok-cli        point the grok CLI at the zoo — GROK MODELS ONLY,
                               paid per call by x402 instead of xAI first-party billing,
                               then TAKE OVER the app's backend: pins api2.cursor.sh in
@@ -118,6 +137,42 @@ usage:
                               and launches Grok Bot with Node TLS override (sudo required;
                               ctrl-c restores /etc/hosts).
                               --no-takeover plain launch · --no-launch config only
+  npx openzoo voice      write like YOU — your own exports, paid per call
+                         voice ingest --telegram <telegram_messages.txt> --twitter <archive dir>
+                               parse your history into turns and bind the tier cascade
+                               (cream / all telegram / all twitter) to the gateway + leCore
+                         voice card --telegram <file>   distil the style card (one paid call)
+                         voice say "draft"              rewrite a draft in your voice
+                         voice login / voice watch      PREHOOK your own outgoing Telegram
+                               messages: type raw, the watcher revises in place (userbot;
+                               "." prefix sends raw). X has no edit API — no equivalent.
+  npx openzoo chatgpt    Configure, install if missing, and launch official ChatGPT
+                         on macOS / Windows / Linux (x64 / ARM64), no TryOmarchy.
+                         Downloads current official DMG / MSIX / .deb as needed.
+                         Uses ~/.openzoo/chatgpt/config.toml (or CODEX_HOME), keeps
+                         other tables and the original backup, starts a local proxy.
+                         Codex / agent mode pays x402; plain chat uses chatgpt.com.
+                         Choose "sign in with API key" (sk-openzoo) if prompted.
+                         --deb <file> (Linux) --config /path/to/config.toml
+                         --model <id> (deepseek-v4-flash) --wire responses|chat --bearer
+                         Savings pill: live shared proxy spend / direct estimate / saved
+                         --no-pill disables the overlay
+                         --no-launch (config only) --no-proxy --tunnel --print
+                         -- <app flags>
+  npx openzoo openclaw   write the zoo into ~/.openclaw/openclaw.json as a model
+                         provider WITH REAL PRICES (OpenClaw's own custom-provider
+                         path hard-codes $0.00 and ignores /v1/models pricing)
+                         --all (whole catalog) --models a,b (exact ids)
+                         --default <id> (set the agents' primary model)
+  npx openzoo aoe [aoe args]  Agent of Empires (tmux session manager for coding
+                         agents): registers "openzoo" as an agent in aoe's
+                         config.toml (= Claude Code on the zoo, detected as
+                         claude so status/resume work), starts a background
+                         proxy if none is up, then runs aoe.
+                         aoe add . -l   one session in this dir, launched
+                         --no-launch (config only) --no-proxy --tunnel
+                         --override-claude (aoe's built-in claude pays via
+                         the zoo too) --no-receipts (skip the Alt+z tool)
   npx openzoo mcp        stdio MCP server (tools: zoo_ask, zoo_bind, zoo_models, zoo_wallet, zoo_contexts)
   npx openzoo unblock    restore the editor's own backend in the hosts file
   npx openzoo tunnel     public-url-only mode (everything key-gated, no keyless localhost)
@@ -128,6 +183,11 @@ usage:
   npx openzoo balance    wallet balance on every rail — Solana (USDC/TOKEN/SOL),
                          Base (USDC/ETH), Robinhood Chain (USDG/memecoins/ETH)
   npx openzoo address    print both funding addresses (Solana + EVM)
+  npx openzoo model [id] pin the model every chat uses, whatever the app sends
+                         (no id = show it · reset|off = clear). Same override the
+                         chat command \`/model <id>\` sets from inside ChatGPT,
+                         Cursor or Claude Code — a running proxy picks it up
+                         without a restart.
   npx openzoo help       this text
 
 point any OpenAI-compatible harness at:
@@ -144,10 +204,8 @@ env:
   OPENZOO_RAIL (unset — force a rail: solana | base | robinhood)
   OPENZOO_BASE_RPC (https://mainnet.base.org)  OPENZOO_RH_RPC (rpc.mainnet.chain.robinhood.com)
   OPENZOO_MAX_USD_PER_CALL (unset — NO per-call ceiling; set to add one)  OPENZOO_DEMO_MAX_USD (0.01)
-  OPENZOO_CONTEXT_MIN_CHARS (16384 — bodies bigger than this bind once + reuse)
-  OPENZOO_NO_CONTEXT_CACHE (0 — set 1 to always ship the full body)
-  OPENZOO_ENABLE_RH (0 — let DEFAULT selection fall through to the Robinhood rail;
-                     OPENZOO_RAIL=robinhood forces it without this)
+  OPENZOO_ENABLE_RH (unset — every offered rail is a fallback, Robinhood tried LAST;
+                     set 0 to drop Robinhood rows from default selection)
   OPENZOO_TUNNEL_MAX_USD (unset — NO public-url session ceiling; set to add one)  OPENZOO_TUNNEL_TOKEN (pin the api key)
   OPENZOO_NO_TUNNEL (0 — set 1 for localhost-only, no public url)`;
 
@@ -157,14 +215,17 @@ async function main() {
     case 'start':
       await (await import('../lib/proxy.js')).startProxy({ autoTunnel: true });
       break;
+    case 'bot':
+      await (await import('../lib/grokcli.js')).runBot(process.argv.slice(3));
+      break;
+    case 'web':
+      await (await import('../lib/grokbotweb.js')).runGrokBotWeb(process.argv.slice(3));
+      break;
     case 'editor':
     case 'cursor':
     case 'vscode':
       // GUI editors read config files, not env vars — see lib/setup.js.
       await (await import('../lib/setup.js')).setupEditor(cmd === 'editor' ? undefined : cmd, process.argv[3]);
-      break;
-    case 'grokbot':
-      await (await import('../lib/grokbot.js')).runGrokBot(process.argv.slice(3));
       break;
     case 'grok-cli':
     case 'grok':
@@ -173,6 +234,39 @@ async function main() {
       // is enough; no patching of the app bundle.
       await (await import('../lib/grokcli.js')).setupGrokBot(process.argv.slice(3));
       break;
+    case 'chatgpt':
+    case 'codex':
+      await (await import('../lib/chatgpt.js')).setupChatGpt(process.argv.slice(3));
+      break;
+    case 'openclaw':
+      await (await import('../lib/openclaw.js')).setupOpenClaw(process.argv.slice(3));
+      break;
+    case 'aoe':
+      await (await import('../lib/aoe.js')).setupAoe(process.argv.slice(3));
+      break;
+    case 'voice':
+      await (await import('../lib/voice.js')).runVoice(process.argv.slice(3));
+      break;
+    case 'sonar':
+      await (await import('../lib/sonar.js')).runSonar(process.argv.slice(3));
+      break;
+    // @openzoobot. runXBot was only ever reachable as a library export, so the
+    // obvious `openzoo xbot` printed usage and did nothing.
+    case 'xbot': {
+      const a = process.argv.slice(3);
+      // --interval accepts seconds (15) or ms (15000); anything under 1000 is
+      // read as seconds, because "--interval 15" meaning 15ms is never intended.
+      const iv = Number(a[a.indexOf('--interval') + 1]);
+      const intervalMs = a.includes('--interval') && Number.isFinite(iv) && iv > 0
+        ? (iv < 1000 ? iv * 1000 : iv) : undefined;
+      await (await import('../lib/xbot.js')).runXBot({
+        once: a.includes('--once'),
+        dryRun: a.includes('--dry-run') || a.includes('--dry'),
+        seed: a.includes('--seed'),
+        ...(intervalMs ? { intervalMs } : {}),
+      });
+      break;
+    }
     case 'mcp':
       await (await import('../lib/mcp.js')).startMcp();
       break;
@@ -233,6 +327,9 @@ async function main() {
         ? process.argv[ei + 1].split(',').map((e) => (e.startsWith('.') ? e : `.${e}`))
         : undefined;
       const mb = (n) => (n / 1048576).toFixed(1);
+      // Delta uploads are routinely a few KB against a multi-MB corpus; "0.0MB
+      // of 3.2MB" reads as a bug. Pick the unit per number.
+      const hb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : n >= 1024 ? `${(n / 1024).toFixed(0)}KB` : `${n}B`);
       const out = await bindPath(target, {
         exts,
         force: process.argv.includes('--force'),
@@ -240,9 +337,23 @@ async function main() {
           if (p.stage === 'reused') console.log(`already bound — ${mb(p.bytes)}MB across ${p.files} file(s) reused, nothing uploaded`);
           if (p.stage === 'start') console.log(`binding ${mb(p.bytes)}MB from ${p.files} file(s) in ${p.parts} part(s)...`);
           if (p.stage === 'part') console.log(`  part ${p.index}/${p.of} bound (${mb(p.bytes)}MB)`);
+          // DELTA: the server already holds most of a re-bound repo, so say
+          // how much is actually crossing the wire — that number is the reason
+          // re-binding after an edit is cheap, and hiding it makes the feature
+          // look like a no-op.
+          if (p.stage === 'delta') {
+            console.log(p.missing === 0
+              ? `delta: server already holds all ${p.chunks} chunk(s) of ${hb(p.bytes)} — nothing to upload`
+              : `delta: ${p.missing} of ${p.chunks} chunk(s) missing on the server, uploading only those...`);
+          }
+          if (p.stage === 'delta-fill') console.log(`  shipped ${hb(p.shipped)} of ${hb(p.of)}${p.remaining ? ` (${p.remaining} still missing)` : ''}`);
         },
       });
       console.log('');
+      if (out.delta) {
+        const pct = out.bytes ? ((100 * out.shipped) / out.bytes).toFixed(1) : '0.0';
+        console.log(`bound via delta — uploaded ${hb(out.shipped)} of ${hb(out.bytes)} (${pct}%)`);
+      }
       console.log(`context: ${out.contextId}`);
       console.log(`ask it:  npx openzoo ask "your question" --context ${out.contextId}`);
       console.log('or send X-HRR-Context: <id> with a small body to /v1/chat/completions');
@@ -250,9 +361,34 @@ async function main() {
     }
     case 'ask': {
       const question = process.argv[3];
-      if (!question) throw new Error('usage: openzoo ask "<question>" [--context <id>] [--model <id>]');
+      if (!question) throw new Error('usage: openzoo ask "<question>" [--context <id>] [--model <id>] [--system <text>] [--web [--web-results N]]');
       const ci = process.argv.indexOf('--context');
       const mi = process.argv.indexOf('--model');
+      // A BARE QUESTION IS A DIFFERENT PRODUCT FROM A BRIEFED ONE.
+      //
+      // This path drives PayClient straight at the gateway, so it never passes
+      // through the local proxy that injects lib/brief.js — the model gets the
+      // user's words and nothing else. OBSERVED from the Omarchy bar widget:
+      // "do you even love omarchy thru this uiux?!?" came back "I think you
+      // mean *anarchy*?" from deepseek, while the same question in the terminal
+      // (Claude Code: full system prompt + the omarchy skill) answered about
+      // DHH, Hyprland and theming. Same gateway, same product, one had context.
+      // A caller that knows where it is running can now say so.
+      const si = process.argv.indexOf('--system');
+      let system = si !== -1 ? process.argv[si + 1] : '';
+      // --web: a keyless DuckDuckGo search, top results injected into THIS
+      // call's system prompt. The x402 rail strips OpenRouter's `plugins`
+      // field, so search-then-inject has to happen here, on the caller's
+      // side. EGRESS: the question text goes to duckduckgo.com. Also on with
+      // OPENZOO_ASK_WEB=1; --web-results N caps the count (default 5).
+      const wantWeb = process.argv.includes('--web') || process.env.OPENZOO_ASK_WEB === '1';
+      if (wantWeb) {
+        const wi = process.argv.indexOf('--web-results');
+        const n = wi !== -1 ? Number(process.argv[wi + 1]) || 5 : 5;
+        const { webSearch, formatWebResults } = await import('../lib/websearch.js');
+        const hits = await webSearch(question, n).catch((e) => { console.error(`web search failed: ${e.message}`); return []; });
+        if (hits.length) system = (system ? system + '\n\n' : '') + formatWebResults(question, hits);
+      }
       const { PayClient } = await import('../lib/pay.js');
       const { config } = await import('../lib/config.js');
       const client = new PayClient();
@@ -263,7 +399,9 @@ async function main() {
         headers,
         body: JSON.stringify({
           model: (mi !== -1 && process.argv[mi + 1]) || process.env.OPENZOO_DEFAULT_MODEL || 'anthropic/claude-opus-5',
-          messages: [{ role: 'user', content: question }],
+          messages: system
+            ? [{ role: 'system', content: system }, { role: 'user', content: question }]
+            : [{ role: 'user', content: question }],
           max_tokens: Number(process.env.OPENZOO_ASK_MAX_TOKENS || 1024),
         }),
       });
@@ -290,11 +428,28 @@ async function main() {
     case 'address':
       (await import('../lib/info.js')).printAddress();
       break;
+    // Same override file the in-chat `/model` command writes. Two doors on one
+    // switch: a harness with no model picker (ChatGPT/Codex) uses the chat
+    // command, everyone else can just type it here.
+    case 'model':
+      await (await import('../lib/modelcommand.js')).cliModel(process.argv[3]);
+      break;
     case 'help':
     case '--help':
     case '-h':
       console.log(HELP);
       break;
+    case 'version':
+    case '--version':
+    case '-v':
+    case '-V': {
+      // Every installer, mise shim and shell script that probes a CLI asks
+      // this first; answering "unknown command" to it failed real installs.
+      const { readFileSync } = await import('fs');
+      const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+      console.log(pkg.version);
+      break;
+    }
     default:
       console.error(`unknown command: ${cmd}\n`);
       console.log(HELP);
