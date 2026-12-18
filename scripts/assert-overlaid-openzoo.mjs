@@ -23,6 +23,12 @@ const REQUIRED = [
   'lib/racesettle.js',
   'lib/hrr.js',
   'lib/livestatus.js',
+  'lib/grokcli.js',
+  'lib/grokbotFetch.js',
+  'lib/openzooPathShim.js',
+  'lib/cursorbackend.js',
+  'lib/cursorapi.js',
+  'lib/grokbotAccount.js',
 ];
 
 function fail(msg) {
