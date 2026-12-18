@@ -24,8 +24,13 @@ const REQUIRED = [
   'lib/hrr.js',
   'lib/livestatus.js',
   'lib/think.js',
-  'lib/relay.js',
   'lib/claudecode.js',
+  'lib/grokcli.js',
+  'lib/grokbotFetch.js',
+  'lib/openzooPathShim.js',
+  'lib/cursorbackend.js',
+  'lib/cursorapi.js',
+  'lib/grokbotAccount.js',
 ];
 
 function fail(msg) {

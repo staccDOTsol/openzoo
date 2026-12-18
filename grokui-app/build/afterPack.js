@@ -103,7 +103,6 @@ const OPENZOO_SIDECAR_EXTRAS = [
 const OPENZOO_SIDECAR_REQUIRED = [
   'lib/think.js',
   'lib/livestatus.js',
-  'lib/relay.js',
   'lib/claudecode.js',
   'lib/launch.js',
   'lib/spill.js',
@@ -119,6 +118,7 @@ function walkRelFiles(dir, prefix) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
+    if (e.name.startsWith('.') || e.name.includes('.bak')) continue;
     const rel = prefix ? `${prefix}/${e.name}` : e.name;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) out.push(...walkRelFiles(full, rel));
@@ -155,7 +155,19 @@ function overlayRepoOpenzooSidecar(stagedNM, projectDir) {
   if (!fs.existsSync(srcLib) || !fs.statSync(srcLib).isDirectory()) {
     throw new Error(`[afterPack] overlay source missing: ${srcLib}`);
   }
-  fs.cpSync(srcLib, destLib, { recursive: true });
+  // Copy the WHOLE repo lib tree. Overlaying cursorbackend.js alone onto
+  // npm's grokbotAccount.js (no grokroomAgentId) is the Linux ESM crash:
+  //   does not provide an export named 'grokroomAgentId'
+  // macOS is case-insensitive so a checkout hid it; AppImage/linux is not.
+  fs.cpSync(srcLib, destLib, {
+    recursive: true,
+    filter: (src) => {
+      const base = path.basename(src);
+      if (base.startsWith('.')) return false;
+      if (base.includes('.bak')) return false;
+      return true;
+    },
+  });
   const srcBin = path.join(repo, 'bin');
   const destBin = path.join(dest, 'bin');
   if (fs.existsSync(srcBin) && fs.statSync(srcBin).isDirectory()) {
@@ -403,14 +415,11 @@ exports.assertCopiedOpenzoo = assertCopiedOpenzoo;
 exports.publishedOpenzooVersion = publishedOpenzooVersion;
 exports.packedAppDir = packedAppDir;
 exports.copyRepoLib = copyRepoLib;
+exports.copyNodeModules = copyNodeModules;
 exports.writeLibEsmPackage = writeLibEsmPackage;
 exports.assertPackedGrokuiLib = assertPackedGrokuiLib;
 
-exports.default = async function afterPack(context) {
-  const appDir = packedAppDir(context);
-  copyRepoLib(appDir, context.packager.projectDir);
-  assertPackedGrokuiLib(appDir);
-  copyNodeModules(context);
+function signAdHocIfNeeded(context) {
   if (context.electronPlatformName !== 'darwin') return;
   const app = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
 
@@ -435,4 +444,14 @@ exports.default = async function afterPack(context) {
   // Fail the BUILD rather than ship another "damaged" DMG.
   execFileSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
   console.log(`[afterPack] ad-hoc signed and verified: ${app}`);
+}
+
+exports.signAdHocIfNeeded = signAdHocIfNeeded;
+
+exports.default = async function afterPack(context) {
+  const appDir = packedAppDir(context);
+  copyRepoLib(appDir, context.packager.projectDir);
+  assertPackedGrokuiLib(appDir);
+  copyNodeModules(context);
+  signAdHocIfNeeded(context);
 };

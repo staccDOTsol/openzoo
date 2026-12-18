@@ -24,7 +24,7 @@ const required = afterPack.OPENZOO_SIDECAR_REQUIRED;
 if (!Array.isArray(required) || !required.includes('lib/think.js')) {
   fail('afterPack.OPENZOO_SIDECAR_REQUIRED must include lib/think.js');
 }
-for (const rel of ['lib/livestatus.js', 'lib/relay.js', 'lib/claudecode.js', 'bin/openzoo.js']) {
+for (const rel of ['lib/livestatus.js', 'lib/claudecode.js', 'bin/openzoo.js']) {
   if (!required.includes(rel)) fail(`required list missing ${rel}`);
 }
 const overlay = afterPack.OPENZOO_SIDECAR_OVERLAY;

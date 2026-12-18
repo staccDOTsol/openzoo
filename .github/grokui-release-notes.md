@@ -1,12 +1,6 @@
-- Silicon Mac users download the arm64.dmg
+- Silicon Mac: download the arm64.dmg
 - Windows: the exe
 - Linux: the AppImage
-
-#65: thinking… fold / short 400s.
-#67: autoscroll.
-#68: gzip relay (no Content-Encoding-stripped gzip 400s).
-#66: Claude Auto on a PTY (/agents /tasks).
-#69: autoheal packed :8402 sidecar (respawn without window restart; 402 still Pay).
 
 ## Claude Code / Auto
 
